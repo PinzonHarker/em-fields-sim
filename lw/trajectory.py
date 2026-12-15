@@ -111,6 +111,49 @@ class Trajectory:
         self._rebuild()
         return self
 
+    def circular(self, radius, omega, duration, center=(0.0, 0.0, 0.0), ramp=0.0, dt=0.005,
+                 label="circular motion"):
+        """Circular motion in the xy plane at angular speed `omega` (counter-clockwise if > 0).
+
+        The charge must be at rest on the circle (at distance `radius` from `center`) when the
+        call starts. Speed β = |omega|·radius (must be < 1). With `ramp` > 0 the angular speed
+        grows smoothly from 0 to `omega` during the first `ramp` time units (smoothstep), so
+        there is no abrupt start; the rest of `duration` is uniform circular motion.
+
+        The momentum γβ follows the circle exactly at every step (the force is the centripetal
+        force plus, during the ramp, the tangential one); each step is a constant-force segment
+        (exact), so the path deviates from the circle only by O(dt²).
+        """
+        center = np.asarray(center, float)
+        r0 = self._x - center
+        if np.linalg.norm(self._u) > 1e-9 or abs(np.linalg.norm(r0[:2]) - radius) > 1e-9 or abs(r0[2]) > 1e-9:
+            raise ValueError("circular(): start at rest on the circle (|x - center| = radius, z = 0)")
+        if abs(omega) * radius >= 1:
+            raise ValueError("|omega|*radius must be < 1")
+        n = int(round(duration / dt))
+        h = duration / n
+        theta = float(np.arctan2(r0[1], r0[0]))
+        sgn = 1.0 if omega >= 0 else -1.0
+
+        def smooth(t):
+            if ramp <= 0 or t >= ramp:
+                return 1.0
+            s = t / ramp
+            return s * s * (3 - 2 * s)
+
+        t_local = 0.0
+        for _ in range(n):
+            w_mid = omega * smooth(t_local + 0.5 * h)
+            th_new = theta + w_mid * h                     # (midpoint rule for the angle)
+            w_new = omega * smooth(t_local + h)
+            beta = abs(w_new) * radius
+            u_t = beta / np.sqrt(1.0 - beta * beta)
+            u_new = u_t * sgn * np.array([-np.sin(th_new), np.cos(th_new), 0.0])
+            self._push((u_new - self._u) / h, h, label if (ramp <= 0 or t_local >= ramp) else "spin-up")
+            theta, t_local = th_new, t_local + h
+        self._rebuild()
+        return self
+
     def coast(self, duration, label="constant velocity"):
         """No force: constant velocity."""
         return self.force((0.0, 0.0, 0.0), duration, label)

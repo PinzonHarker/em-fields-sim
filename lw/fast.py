@@ -181,7 +181,7 @@ def _near_charge(px, py, t, d2, tlook, tref, X, U, A, off):
 
 @njit(cache=True)
 def _trace_kernel(cx, cy, n, r0, h, steps, x0, x1, y0, y1, t,
-                  tlook, tref, X, U, A, off, xinit, binit, q, path):
+                  tlook, tref, X, U, A, off, xinit, binit, q, path, angs):
     """RK4 field lines of E from a ring of seeds; exact field at every stage.
 
     path: (n, steps+1, 2), filled with NaN after a line ends: it leaves the
@@ -190,7 +190,7 @@ def _trace_kernel(cx, cy, n, r0, h, steps, x0, x1, y0, y1, t,
     path[:] = np.nan
     stop2 = (0.35 * r0) ** 2
     for i in range(n):
-        ang = 2.0 * math.pi * (i + 0.5) / n
+        ang = angs[i]
         rxh, ryh = math.cos(ang), math.sin(ang)
         px, py = cx + r0 * rxh, cy + r0 * ryh
         e = _field_point(px, py, 0.0, t, tlook, tref, X, U, A, off, xinit, binit, q)
@@ -218,6 +218,99 @@ def _trace_kernel(cx, cy, n, r0, h, steps, x0, x1, y0, y1, t,
 
 
 # ----------------------------------------------------------------------
+# 3D field lines (E or B), with closure detection
+# ----------------------------------------------------------------------
+@njit(cache=True)
+def _dir3(px, py, pz, kind, sign, t, tlook, tref, X, U, A, off, xinit, binit, q):
+    r = _field_point(px, py, pz, t, tlook, tref, X, U, A, off, xinit, binit, q)
+    if kind == 0:
+        fx, fy, fz = r[0], r[1], r[2]
+    else:
+        fx, fy, fz = r[3], r[4], r[5]
+    m = math.sqrt(fx * fx + fy * fy + fz * fz) + 1e-300
+    return sign * fx / m, sign * fy / m, sign * fz / m
+
+
+@njit(cache=True)
+def _seg_dist(ax, ay, az, bx, by, bz, px, py, pz):
+    """Distance from point p to the segment a-b."""
+    ux, uy, uz = bx - ax, by - ay, bz - az
+    wx, wy, wz = px - ax, py - ay, pz - az
+    uu = ux * ux + uy * uy + uz * uz
+    s = 0.0 if uu == 0.0 else (wx * ux + wy * uy + wz * uz) / uu
+    s = min(1.0, max(0.0, s))
+    dx, dy, dz = wx - s * ux, wy - s * uy, wz - s * uz
+    return math.sqrt(dx * dx + dy * dy + dz * dz)
+
+
+@njit(cache=True)
+def _trace3d_kernel(seeds, signs, kind, h, steps, lo, hi, close_tol, min_arc, t,
+                    tlook, tref, X, U, A, off, xinit, binit, q, path, info):
+    """RK4 lines of E (kind 0) or B (kind 1) in 3D with the exact field.
+
+    A line ends when it leaves the box [lo, hi], after `steps` steps, or when it
+    comes back to its seed (closed line: after an arc of at least min_arc, the
+    last step passes within close_tol of the seed). info[i] = (closed, gap, arc),
+    where gap is the distance between the seed and the point where the line comes back
+    (one exact-length RK4 step to the point nearest the seed): the closure error.
+    """
+    path[:] = np.nan
+    for i in range(seeds.shape[0]):
+        sx, sy, sz = seeds[i, 0], seeds[i, 1], seeds[i, 2]
+        px, py, pz = sx, sy, sz
+        sg = signs[i]
+        path[i, 0, 0] = px; path[i, 0, 1] = py; path[i, 0, 2] = pz
+        info[i, 0] = 0.0; info[i, 1] = np.nan; info[i, 2] = 0.0
+        arc = 0.0
+        for s in range(steps):
+            k1 = _dir3(px, py, pz, kind, sg, t, tlook, tref, X, U, A, off, xinit, binit, q)
+            k2 = _dir3(px + 0.5 * h * k1[0], py + 0.5 * h * k1[1], pz + 0.5 * h * k1[2],
+                       kind, sg, t, tlook, tref, X, U, A, off, xinit, binit, q)
+            k3 = _dir3(px + 0.5 * h * k2[0], py + 0.5 * h * k2[1], pz + 0.5 * h * k2[2],
+                       kind, sg, t, tlook, tref, X, U, A, off, xinit, binit, q)
+            k4 = _dir3(px + h * k3[0], py + h * k3[1], pz + h * k3[2],
+                       kind, sg, t, tlook, tref, X, U, A, off, xinit, binit, q)
+            nx = px + h / 6.0 * (k1[0] + 2 * k2[0] + 2 * k3[0] + k4[0])
+            ny = py + h / 6.0 * (k1[1] + 2 * k2[1] + 2 * k3[1] + k4[1])
+            nz = pz + h / 6.0 * (k1[2] + 2 * k2[2] + 2 * k3[2] + k4[2])
+            arc += h
+            path[i, s + 1, 0] = nx; path[i, s + 1, 1] = ny; path[i, s + 1, 2] = nz
+            ux, uy, uz = nx - px, ny - py, nz - pz
+            uu = ux * ux + uy * uy + uz * uz
+            if uu < 1e-24 * h * h:
+                # zero field here (e.g. not reached yet by any wave): the line cannot go on
+                path[i, s + 1, 0] = np.nan
+                break
+            if arc > min_arc:
+                d = _seg_dist(px, py, pz, nx, ny, nz, sx, sy, sz)
+                sp = ((sx - px) * ux + (sy - py) * uy + (sz - pz) * uz) / uu
+                if d < close_tol and 0.0 <= sp <= 1.0:
+                    # closing step: one RK4 step of length sp*h from p, to the point of the
+                    # line nearest the seed; its distance to the seed is the closure error
+                    hh = sp * h
+                    c1 = k1
+                    c2 = _dir3(px + 0.5 * hh * c1[0], py + 0.5 * hh * c1[1], pz + 0.5 * hh * c1[2],
+                               kind, sg, t, tlook, tref, X, U, A, off, xinit, binit, q)
+                    c3 = _dir3(px + 0.5 * hh * c2[0], py + 0.5 * hh * c2[1], pz + 0.5 * hh * c2[2],
+                               kind, sg, t, tlook, tref, X, U, A, off, xinit, binit, q)
+                    c4 = _dir3(px + hh * c3[0], py + hh * c3[1], pz + hh * c3[2],
+                               kind, sg, t, tlook, tref, X, U, A, off, xinit, binit, q)
+                    ex = px + hh / 6.0 * (c1[0] + 2 * c2[0] + 2 * c3[0] + c4[0])
+                    ey = py + hh / 6.0 * (c1[1] + 2 * c2[1] + 2 * c3[1] + c4[1])
+                    ez = pz + hh / 6.0 * (c1[2] + 2 * c2[2] + 2 * c3[2] + c4[2])
+                    arc += hh - h
+                    info[i, 0] = 1.0
+                    info[i, 1] = math.sqrt((ex - sx) ** 2 + (ey - sy) ** 2 + (ez - sz) ** 2)
+                    path[i, s + 1, 0] = sx; path[i, s + 1, 1] = sy; path[i, s + 1, 2] = sz
+                    break
+            px, py, pz = nx, ny, nz
+            if (px < lo[0] or px > hi[0] or py < lo[1] or py > hi[1]
+                    or pz < lo[2] or pz > hi[2]):
+                break
+        info[i, 2] = arc
+
+
+# ----------------------------------------------------------------------
 # Public API
 # ----------------------------------------------------------------------
 class FastEngine:
@@ -226,6 +319,11 @@ class FastEngine:
     def __init__(self, charges):
         self.charges = list(charges)
         self.pack = Pack(self.charges)
+
+    def plane_field(self, pts2, t):
+        """In-plane E (m, 2) at 2D points (z = 0); helper for the line seeding."""
+        P = np.zeros((len(pts2), 3)); P[:, :2] = pts2
+        return self.fields(P, t)[0][:, :2]
 
     def fields(self, r, t):
         """(E, B) at points r (..., 3); same convention as lw.total_field."""
@@ -237,13 +335,19 @@ class FastEngine:
         return out[..., :3], out[..., 3:]
 
     def field_lines(self, t, center, xlim, ylim, n_lines=28, r0=0.45, h=0.04,
-                    max_length=42.0):
-        """Field lines of E in the z=0 plane, seeded on a ring around `center`."""
+                    max_length=42.0, angles=None):
+        """Field lines of E in the z=0 plane, seeded on a ring around `center`.
+
+        angles: seed angles on the ring (default: uniform; see lw.seeding for equal flux).
+        """
+        if angles is None:
+            angles = np.pi * 2.0 * (np.arange(n_lines) + 0.5) / n_lines
+        angles = np.ascontiguousarray(angles, dtype=np.float64)
         steps = int(round(max_length / h))
         path = np.empty((n_lines, steps + 1, 2))
         _trace_kernel(float(center[0]), float(center[1]), n_lines, r0, h, steps,
                       xlim[0], xlim[1], ylim[0], ylim[1], float(t),
-                      *self.pack.args(), path)
+                      *self.pack.args(), path, angles)
         lines = []
         for i in range(n_lines):
             p = path[i]
@@ -251,3 +355,31 @@ class FastEngine:
             if len(p) > 1:
                 lines.append(p)
         return lines
+
+    def trace3d(self, seeds, t, kind="B", h=0.04, max_length=60.0, box=None,
+                signs=None, close_tol=None, min_arc=None):
+        """3D field lines of E or B from `seeds` (n, 3), exact field at every RK4 stage.
+
+        Returns (lines, info): lines is a list of (m, 3) arrays (a closed line ends on
+        its seed); info is (n, 3) with columns closed (0/1), closure gap, arc length.
+        """
+        seeds = np.ascontiguousarray(np.atleast_2d(seeds), dtype=np.float64)
+        n = len(seeds)
+        signs = np.ones(n) if signs is None else np.ascontiguousarray(signs, dtype=np.float64)
+        if box is None:
+            box = (np.full(3, -1e9), np.full(3, 1e9))
+        lo = np.ascontiguousarray(box[0], dtype=np.float64)
+        hi = np.ascontiguousarray(box[1], dtype=np.float64)
+        close_tol = 0.5 * h if close_tol is None else close_tol
+        min_arc = 4.0 * h if min_arc is None else min_arc
+        steps = int(round(max_length / h))
+        path = np.empty((n, steps + 2, 3))
+        info = np.empty((n, 3))
+        _trace3d_kernel(seeds, signs, 0 if kind == "E" else 1, float(h), steps, lo, hi,
+                        float(close_tol), float(min_arc), float(t), *self.pack.args(),
+                        path, info)
+        lines = []
+        for i in range(n):
+            p = path[i]
+            lines.append(p[~np.isnan(p[:, 0])])
+        return lines, info

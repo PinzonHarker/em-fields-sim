@@ -16,7 +16,9 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 from matplotlib.collections import LineCollection  # noqa: E402
-from matplotlib.colors import LinearSegmentedColormap, SymLogNorm  # noqa: E402
+from matplotlib.colors import LinearSegmentedColormap, Normalize, SymLogNorm  # noqa: E402
+
+from lw.seeding import flux_seed_angles, is_axial  # noqa: E402
 
 DPI = 100
 BG = "#ffffff"
@@ -30,6 +32,7 @@ CMAP_B = LinearSegmentedColormap.from_list(          # pure-white centre, blue (
                "#fddbc7", "#ef8a62", "#b2182b", "#67001f"])
 LOGE_MIN, LOGE_MAX = -2.2, 0.8                       # fixed log10|E| range (comparable frames)
 B_LIM, B_LINTHRESH = 1.0, 2e-3
+LIN_VMAX = 0.15                                      # default linear colour limit (|field| units)
 V_ARROW, A_ARROW = 3.0, 6.0                          # arrow lengths per unit β and β̇ (map units)
 
 
@@ -93,14 +96,15 @@ def _bilinear(F, xs, ys, x, y):
             + F[iy + 1, ix] * (1 - tx) * ty + F[iy + 1, ix + 1] * tx * ty)
 
 
-def field_lines(Ex, Ey, xs, ys, center, n_lines=28, r0=0.45, h=0.06, max_steps=700):
+def field_lines(Ex, Ey, xs, ys, center, n_lines=28, r0=0.45, h=0.06, max_steps=700,
+                angles=None):
     """Field lines of E (in the plane) that start on a small ring around `center`
     and are followed outward with RK4 until they leave the window.
 
-    Seeds are equally spaced in angle. The lines are exact lines of the in-plane
+    Seeds are equally spaced in angle unless `angles` is given. The lines are exact lines of the in-plane
     field; their spacing is only a visual aid (the colour map carries |E|).
     """
-    ang = 2 * np.pi * (np.arange(n_lines) + 0.5) / n_lines
+    ang = 2 * np.pi * (np.arange(n_lines) + 0.5) / n_lines if angles is None else angles
     rhat = np.stack([np.cos(ang), np.sin(ang)], axis=-1)
     p = np.asarray(center)[None, :2] + r0 * rhat
     e0 = np.stack([_bilinear(Ex, xs, ys, p[:, 0], p[:, 1]),
@@ -158,8 +162,13 @@ def close_writer(proc):
 # ----------------------------------------------------------------------
 class FieldPanel:
     def __init__(self, scenario, xs, ys, kind, height, n_lines=28, line_fn=None, show_lines=True,
-                 e_mode="magnitude"):
+                 e_mode="magnitude", scale="linear", vmax=LIN_VMAX, seeding="flux"):
         assert kind in ("E", "B") and e_mode in ("magnitude", "signed")
+        assert scale in ("linear", "log")
+        self.scale, self.vmax = scale, vmax
+        self.seeding = seeding
+        self.axial = seeding == "flux" and is_axial(scenario.charges, scenario.duration)
+        lin = scale == "linear"
         self.signed_E = (kind == "E" and e_mode == "signed")   # show E_psi with sign
         self.show_lines = show_lines            # draw E field lines (E panel only)
         self.scenario, self.xs, self.ys, self.kind, self.n_lines = scenario, xs, ys, kind, n_lines
@@ -174,28 +183,38 @@ class FieldPanel:
                                      (H - m["bottom"] - m["top"]) / H])
         ext = (*scenario.xlim, *scenario.ylim)
         empty = np.zeros((len(ys), len(xs)))
+        def signed_norm():
+            if lin:
+                return Normalize(vmin=-vmax, vmax=vmax)
+            return SymLogNorm(B_LINTHRESH, vmin=-B_LIM, vmax=B_LIM, linscale=0.35, base=10)
+
+        signed_ticks = [-vmax, -vmax / 2, 0, vmax / 2, vmax] if lin else [-1, -0.1, 0, 0.1, 1]
+        tag = "linear" if lin else "symlog"
         if self.signed_E:
             self.im = self.ax.imshow(empty, origin="lower", extent=ext, cmap=CMAP_B,
-                                     norm=SymLogNorm(B_LINTHRESH, vmin=-B_LIM, vmax=B_LIM,
-                                                     linscale=0.35, base=10),
-                                     interpolation="bilinear")
+                                     norm=signed_norm(), interpolation="bilinear")
             title = "Electric field  E (signed)"
-            sub = "color: E_ψ, azimuthal component around the charge" + (
+            sub = f"color: E_ψ ({tag}), azimuthal component around the charge" + (
                 "   ·   lines: field lines" if show_lines else "")
-            ticks, label = [-1, -0.1, 0, 0.1, 1], "E_ψ"
+            ticks, label = signed_ticks, "E_ψ"
         elif kind == "E":
-            self.im = self.ax.imshow(empty, origin="lower", extent=ext, cmap=CMAP_E,
-                                     vmin=LOGE_MIN, vmax=LOGE_MAX, interpolation="bilinear")
-            title, sub = "Electric field  E", ("color: log₁₀|E|   ·   lines: field lines" if show_lines
-                                              else "color: log₁₀|E|")
-            ticks, label = [-2, -1, 0], "log₁₀|E|"
+            if lin:
+                self.im = self.ax.imshow(empty, origin="lower", extent=ext, cmap=CMAP_E,
+                                         vmin=0.0, vmax=vmax, interpolation="bilinear")
+                title, sub = "Electric field  E", ("color: |E| (linear)   ·   lines: field lines"
+                                                  if show_lines else "color: |E| (linear)")
+                ticks, label = [0, vmax / 2, vmax], "|E|"
+            else:
+                self.im = self.ax.imshow(empty, origin="lower", extent=ext, cmap=CMAP_E,
+                                         vmin=LOGE_MIN, vmax=LOGE_MAX, interpolation="bilinear")
+                title, sub = "Electric field  E", ("color: log₁₀|E|   ·   lines: field lines"
+                                                  if show_lines else "color: log₁₀|E|")
+                ticks, label = [-2, -1, 0], "log₁₀|E|"
         else:
             self.im = self.ax.imshow(empty, origin="lower", extent=ext, cmap=CMAP_B,
-                                     norm=SymLogNorm(B_LINTHRESH, vmin=-B_LIM, vmax=B_LIM,
-                                                     linscale=0.35, base=10),
-                                     interpolation="bilinear")
-            title, sub = "Magnetic field  B", "color: B_z (perpendicular to the plane)"
-            ticks, label = [-1, -0.1, 0, 0.1, 1], "B_z"
+                                     norm=signed_norm(), interpolation="bilinear")
+            title, sub = "Magnetic field  B", f"color: B_z ({tag}, perpendicular to the plane)"
+            ticks, label = signed_ticks, "B_z"
         _style_axes(self.ax, s)
         self.ax.set_xlim(scenario.xlim); self.ax.set_ylim(scenario.ylim)
         self.ax.set_aspect("equal")
@@ -205,6 +224,8 @@ class FieldPanel:
         cax = self.ax.inset_axes([0.03, 0.925, 0.30, 0.024])
         cb = self.fig.colorbar(self.im, cax=cax, orientation="horizontal")
         cb.set_ticks(ticks)
+        if lin:
+            cb.ax.xaxis.set_major_formatter(lambda x, _: f"{x:.3g}")
         cb.ax.tick_params(colors=FG, labelsize=7.5 * s, length=2)
         cb.outline.set_edgecolor(GRID)
         cax.set_title(label, color=FG, fontsize=8 * s, pad=2)
@@ -224,7 +245,7 @@ class FieldPanel:
             self.ax.add_collection(self.lines)
 
     def draw(self, t, data):
-        Ex, Ey, logE, Bz, Epsi = data
+        Ex, Ey, logE, Bz, Epsi, Emag = data
         traj = self.scenario.charges[0].traj
         xc, _, _ = traj.state(np.array(t))
         self.glow.set_data([xc[0]], [xc[1]])
@@ -233,13 +254,19 @@ class FieldPanel:
         if self.kind == "B":
             self.im.set_data(Bz)
             return
-        self.im.set_data(Epsi if self.signed_E else logE)
+        self.im.set_data(Epsi if self.signed_E else (Emag if self.scale == "linear" else logE))
         if not self.show_lines:
             return
         if self.line_fn is not None:
-            self.lines.set_segments(self.line_fn(t, xc[:2]))
+            self.lines.set_segments(self.line_fn(t, xc[:2], self.axial))
         else:
-            self.lines.set_segments(field_lines(Ex, Ey, self.xs, self.ys, xc, self.n_lines))
+            ang = None
+            if self.axial:
+                efn = lambda P: np.stack([_bilinear(Ex, self.xs, self.ys, P[:, 0], P[:, 1]),  # noqa: E731
+                                          _bilinear(Ey, self.xs, self.ys, P[:, 0], P[:, 1])], -1)
+                ang = flux_seed_angles(efn, xc[:2], 0.45, self.n_lines)
+            self.lines.set_segments(field_lines(Ex, Ey, self.xs, self.ys, xc, self.n_lines,
+                                                angles=ang))
 
     def frame_rgba(self):
         self.fig.canvas.draw()
