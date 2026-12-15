@@ -21,5 +21,5 @@ scenario = Scenario(
     xlim=(-14.0, 14.0),
     ylim=(-7.875, 7.875),                # 16:9 window
     duration=24.5,
-    title="Electron under constant force (never exceeds c)",
+    title="Electron under forces along x",
 )

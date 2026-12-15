@@ -1,0 +1,606 @@
+% ---------------------------------------------------------------------------
+% Documentación científica de em-fields-sim
+% Compilar con:  pdflatex em_fields_documentation.tex  (dos veces)
+% Las figuras están en docs/figures/.
+% ---------------------------------------------------------------------------
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+% Si babel-spanish no está instalado, se usan nombres en español escritos a mano.
+\IfFileExists{spanish.ldf}{%
+  \usepackage[spanish,es-noshorthands,es-tabla]{babel}}{%
+  \usepackage[english]{babel}%
+  \AtBeginDocument{%
+    \renewcommand{\contentsname}{Contenido}%
+    \renewcommand{\figurename}{Figura}%
+    \renewcommand{\tablename}{Tabla}%
+    \renewcommand{\refname}{Referencias}%
+    \renewcommand{\abstractname}{Resumen}%
+    \renewcommand{\appendixname}{Apéndice}%
+    \renewcommand{\today}{15 de diciembre de 2026}}}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{amsmath,amssymb,bm}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{caption}
+\usepackage{microtype}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage[colorlinks=true,linkcolor=blue!50!black,citecolor=blue!50!black,urlcolor=blue!50!black]{hyperref}
+
+\captionsetup{font=small,labelfont=bf}
+\setlength{\parskip}{0.4em}
+\setlength{\parindent}{0pt}
+\lstset{basicstyle=\ttfamily\small,breaklines=true,frame=single,columns=fullflexible,
+        backgroundcolor=\color{gray!6}}
+
+% Notación
+\newcommand{\vv}[1]{\bm{#1}}
+\newcommand{\bdot}{\dot{\bm{\beta}}}
+\newcommand{\ret}[1]{\left[#1\right]_{\mathrm{ret}}}
+\newcommand{\dd}{\mathrm{d}}
+
+\title{\textbf{Campos eléctrico y magnético de una carga puntual en movimiento arbitrario:\\
+fundamentos físicos y simulación numérica exacta}\\[0.4em]
+\large Documentación del proyecto \texttt{em-fields-sim}}
+\author{Andrés Pinzón}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Se documenta una herramienta de simulación de los campos electromagnéticos de una carga
+puntual con trayectoria prescrita. A diferencia de los métodos de diferencias finitas en el
+dominio del tiempo, los campos se calculan de forma \emph{exacta} y local a partir de las
+expresiones de Liénard--Wiechert, resolviendo para cada punto del espacio y cada instante el
+tiempo retardado. Las trayectorias se construyen como sucesiones de segmentos de fuerza
+constante con solución analítica en forma cerrada, lo que garantiza que la velocidad nunca
+alcanza $c$. Se describen los fundamentos físicos, el método numérico, la implementación
+(un solucionador en NumPy y otro compilado con Numba), la visualización y la verificación
+cuantitativa frente a resultados analíticos conocidos. Se presentan cuatro escenarios: movimiento
+uniforme, aceleración y frenado relativistas, un oscilador relativista bajo fuerza
+restauradora y una antena de dipolo corto. En el segundo se explican y miden tres fenómenos: el
+salto del campo eléctrico a través del frente de luz emitido al detenerse la carga, la
+inversión del campo magnético de radiación con el signo de la aceleración y la anulación
+simultánea del campo magnético en el punto de retorno del movimiento hiperbólico.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+%% =========================================================================
+\section{Introducción y alcance}
+%% =========================================================================
+El objetivo del proyecto es visualizar, con rigor cuantitativo, cómo una carga puntual con
+trayectoria arbitraria genera campos eléctrico $\vv{E}$ y magnético $\vv{B}$, y en particular
+cómo se forman y se propagan las ondas electromagnéticas cuando la carga se acelera. La
+información solo se propaga a la velocidad de la luz, de modo que el campo en un punto del espacio
+y en un instante dado depende únicamente del estado de la carga en un instante anterior, el tiempo
+retardado.
+
+La simulación es un \emph{cálculo de campos para una trayectoria impuesta}: la carga sigue el
+movimiento que el usuario define y el campo se deriva de él. No se resuelve la dinámica
+autoconsistente de la carga bajo su propio campo (reacción de radiación) ni la interacción
+entre varias cargas; estas son extensiones previstas (sección~\ref{sec:limites}).
+
+Los resultados se presentan como vídeos pregenerados: un vídeo para cada campo y un vídeo de
+resumen que los combina con la trayectoria, sin recalcular los campos.
+
+%% =========================================================================
+\section{Fundamentos físicos}
+%% =========================================================================
+\subsection{Unidades y convenciones}
+Se adoptan unidades en las que $c=1$ y $q/(4\pi\varepsilon_0)=1$ para la carga unidad. La unidad de
+longitud $L$ es arbitraria; la de tiempo es $T=L/c$. Con ello:
+\begin{itemize}
+  \item la velocidad $\vv{\beta}=\vv{v}/c$ es adimensional, con $|\vv{\beta}|<1$;
+  \item $\vv{E}$ y $\vv{B}$ se expresan en unidades de $q/(4\pi\varepsilon_0 L^2)$ y tienen la
+        misma dimensión;
+  \item la carga del electrón es $q=-1$.
+\end{itemize}
+El simulador trabaja siempre con vectores de tres componentes; la primera visualización muestra el
+plano $z=0$, en el que se encuentra el movimiento.
+
+\subsection{Tiempo retardado y campos de Liénard--Wiechert}
+Sea $\vv{x}(t)$ la trayectoria de la carga. Para un punto de observación $\vv{r}$ y un instante $t$,
+el tiempo retardado $t_r$ es la solución de
+\begin{equation}
+  t_r + \bigl|\vv{r}-\vv{x}(t_r)\bigr| = t .
+  \label{eq:retardado}
+\end{equation}
+Definiendo, evaluadas en $t_r$, $\vv{R}=\vv{r}-\vv{x}(t_r)$, $R=|\vv{R}|$, $\vv{n}=\vv{R}/R$,
+$\vv{\beta}=\dd\vv{x}/\dd t$ y $\kappa = 1-\vv{n}\cdot\vv{\beta}$, los campos de una carga puntual son
+\cite{jackson,landau}
+\begin{align}
+  \vv{E}(\vv{r},t) &= q\,\ret{\frac{(\vv{n}-\vv{\beta})(1-\beta^{2})}{\kappa^{3}R^{2}}
+        \;+\; \frac{\vv{n}\times\bigl[(\vv{n}-\vv{\beta})\times\bdot\bigr]}{\kappa^{3}R}},
+        \label{eq:E}\\[0.3em]
+  \vv{B}(\vv{r},t) &= \ret{\vv{n}\times\vv{E}} .
+        \label{eq:B}
+\end{align}
+El primer término de~\eqref{eq:E} es el \emph{campo de velocidad} (o de Coulomb generalizado),
+independiente de la aceleración y que decae como $R^{-2}$. El segundo es el \emph{campo de
+radiación} o de aceleración: es proporcional a $\bdot$, decae como $R^{-1}$ y es transversal a
+$\vv{n}$. Este último domina a grandes distancias y es el responsable del transporte de energía
+al infinito. Para varias cargas rige la superposición.
+
+\paragraph{Unicidad del tiempo retardado.}
+Sea $g(\tau)=t-\tau-|\vv{r}-\vv{x}(\tau)|$. Su derivada es $g'(\tau)=-1+\vv{n}\cdot\vv{\beta}=-\kappa$,
+y como $|\vv{\beta}|<1$, $\kappa>0$: $g$ es estrictamente decreciente y la ecuación
+$g(\tau)=0$ tiene una única raíz para cada $(\vv{r},t)$. Esta propiedad fundamenta el
+algoritmo de la sección~\ref{sec:retardado}.
+
+\subsection{Límites conocidos usados como verificación}
+\begin{description}
+  \item[Carga en reposo.] Con $\vv{\beta}=\bdot=0$, \eqref{eq:E} se reduce al campo de Coulomb
+        $\vv{E}=q\,\vv{n}/R^{2}$ y $\vv{B}=0$.
+  \item[Velocidad constante.] Con $\bdot=0$ el campo coincide con el de Heaviside--Feynman, expresado
+        con respecto a la posición \emph{presente} $\vv{R}_p$ de la carga,
+        \begin{equation}
+          \vv{E}=\frac{q\,(1-\beta^{2})\,\hat{\vv{R}}_p}{R_p^{2}\,\bigl(1-\beta^{2}\sin^{2}\theta\bigr)^{3/2}},
+          \label{eq:heaviside}
+        \end{equation}
+        donde $\theta$ es el ángulo entre $\vv{R}_p$ y $\vv{\beta}$ \cite{jackson}.
+  \item[Ley de Gauss.] El flujo de $\vv{E}$ a través de una superficie cerrada que encierra a la
+        carga es $4\pi q$ (en estas unidades) incluso con la carga acelerada.
+  \item[Fórmula de Larmor.] Para $\beta\ll1$, la potencia radiada es $P=\tfrac23\,q^{2}|\bdot|^{2}$
+        \cite{jackson}.
+\end{description}
+
+\subsection{Radiación de un dipolo oscilante}
+\label{sec:dipolo}
+Si la carga oscila a lo largo de $\hat{\vv{x}}$ con $x(t)=a\cos\omega t$ y amplitud pequeña
+($\beta_{\max}=a\omega\ll1$, $a\ll\lambda=2\pi c/\omega$), el campo de radiación en la zona
+lejana, en el plano de la oscilación y con $\vv{n}=(\cos\psi,\sin\psi)$, es
+\begin{equation}
+  \vv{E}_{\mathrm{rad}} = \frac{q\,\sin\psi\,a_x(t-R)}{R}\;\hat{\vv{\psi}},
+  \qquad
+  a_x(t)=-a\omega^{2}\cos\omega t,
+  \label{eq:dipolo}
+\end{equation}
+con $\hat{\vv{\psi}}=(-\sin\psi,\cos\psi)$ el vector azimutal. Para $q=-1$, el campo magnético
+perpendicular al plano satisface
+\begin{equation}
+  B_z = \vv{n}\times\vv{E}_{\mathrm{rad}}\cdot\hat{\vv{z}} = E_\psi
+  = \frac{a\omega^{2}\sin\psi}{R}\cos\!\bigl[\omega(t-R)\bigr],
+  \label{eq:BzEpsi}
+\end{equation}
+es decir, $\vv{E}$ y $\vv{B}$ están en fase, tienen igual magnitud ($c=1$) y son perpendiculares
+entre sí y a la dirección de propagación. La amplitud depende de $\sin\psi$: es máxima en el
+plano perpendicular al dipolo y se anula sobre su eje. La potencia angular es proporcional a
+$\sin^{2}\psi$, el patrón en forma de toro de los dipolos.
+
+%% =========================================================================
+\section{Modelo de trayectorias}
+%% =========================================================================
+\subsection{Fuerza constante a tramos}
+La dinámica relativista de una partícula de masa $m$ bajo una fuerza $\vv{F}$ es
+$\dd\vv{p}/\dd t=\vv{F}$, con $\vv{p}=m\gamma\vv{v}$. Se define el momento reducido
+$\vv{u}=\gamma\vv{\beta}$ y la \emph{aceleración de fuerza}
+\begin{equation}
+  \vv{A}\equiv\frac{\dd\vv{u}}{\dd t}=\frac{\vv{F}}{mc}.
+  \label{eq:A}
+\end{equation}
+Una trayectoria se construye como una sucesión de segmentos con $\vv{A}$ constante. En cada uno,
+$\vv{u}(t)=\vv{u}_0+\vv{A}\,\tau$ con $\tau=t-t_0$, y
+$\gamma=\sqrt{1+u^{2}}$, $\vv{\beta}=\vv{u}/\gamma$, de modo que $|\vv{\beta}|<1$ siempre: la
+velocidad de la luz no puede superarse por construcción. A bajas velocidades $\vv{A}\approx\vv{a}$,
+la aceleración ordinaria.
+
+\paragraph{Posición en forma cerrada.}
+Descomponiendo $\vv{u}_0$ en las componentes paralela ($u_{0\parallel}$) y perpendicular
+($\vv{u}_{0\perp}$) a $\hat{\vv{A}}$, con $s=1+|\vv{u}_{0\perp}|^{2}$,
+$u_\parallel=u_{0\parallel}+|\vv{A}|\tau$ y $\gamma=\sqrt{s+u_\parallel^{2}}$:
+\begin{align}
+  x_\parallel &= x_{0\parallel}+\frac{\gamma-\gamma_0}{|\vv{A}|}
+               = x_{0\parallel}+\frac{\tau\,(u_\parallel+u_{0\parallel})}{\gamma+\gamma_0},
+               \label{eq:xpar}\\
+  \vv{x}_\perp &= \vv{x}_{0\perp}+\frac{\vv{u}_{0\perp}}{|\vv{A}|}
+     \left[\operatorname{asinh}\frac{u_\parallel}{\sqrt{s}}-\operatorname{asinh}\frac{u_{0\parallel}}{\sqrt{s}}\right].
+     \label{eq:xperp}
+\end{align}
+La segunda forma de~\eqref{eq:xpar} evita la cancelación numérica para $\tau$ pequeño. La
+aceleración para la fórmula~\eqref{eq:E} resulta de derivar $\vv{\beta}=\vv{u}/\gamma$:
+\begin{equation}
+  \bdot=\frac{\vv{A}}{\gamma}-\frac{\vv{u}\,(\vv{u}\cdot\vv{A})}{\gamma^{3}} .
+  \label{eq:bdot}
+\end{equation}
+Para una fuerza paralela a la velocidad, $\bdot=\vv{A}/\gamma^{3}$.
+
+\paragraph{Movimiento hiperbólico.}
+\sloppy Con $\vv{A}$ constante y paralela a $\vv{u}$, $u=A(t-t_c)$ y $\gamma=\sqrt{1+A^{2}(t-t_c)^{2}}$, de
+modo que $\bigl[A(x-x_c)\bigr]^{2}-A^{2}(t-t_c)^{2}=1$: la trayectoria es una hipérbola en el
+espacio-tiempo, la de aceleración propia constante \cite{rohrlich}. El instante $t_c$, con
+$u=0$, es su punto de retorno; la trayectoria es simétrica respecto a él.
+
+\paragraph{Continuidad.}
+La velocidad es continua en todo instante, pero $\vv{A}$ puede cambiar abruptamente de un segmento
+al siguiente (la fuerza se conecta o desconecta de golpe). Un cambio instantáneo de velocidad
+exigiría una fuerza infinita y no se permite: para detener la carga se usa el método
+\texttt{brake}, que impone $\vv{A}=-\vv{u}/\Delta t$ y alcanza el reposo exacto.
+
+\subsection{Oscilador relativista con fuerza restauradora}
+Una fuerza restauradora $\vv{F}=-k_{\mathrm{f}}(\vv{x}-\vv{x}_c)$ equivale a
+$\vv{A}=-k\,(\vv{x}-\vv{x}_c)$ con $k=k_{\mathrm{f}}/(mc)$ (unidades $T^{-2}$ en $c=1$). Para
+amplitud pequeña la frecuencia es $\omega=\sqrt{k}$. A amplitud relativista el movimiento es
+anarmónico: se conserva la energía $\gamma+\tfrac12 k\,|\vv{x}-\vv{x}_c|^{2}$ (en unidades de $mc^{2}$), el
+periodo crece ligeramente y la velocidad máxima es algo menor que $a\omega$.
+
+Como la fuerza no es constante, el método \texttt{restoring} la aproxima con segmentos cortos de
+duración $h$. En cada uno, $\vv{A}$ se evalúa en la posición estimada al punto medio del
+segmento (predictor de medio paso), con lo que el error es de segundo orden en $h$. Cada segmento se
+integra de forma exacta con \eqref{eq:xpar}--\eqref{eq:xperp}. Se usa $h=0.01$ por defecto.
+
+%% =========================================================================
+\section{Método numérico}
+%% =========================================================================
+\subsection{Resolución del tiempo retardado}
+\label{sec:retardado}
+Para cada punto y cada instante se resuelve $g(\tau)=0$ con el método de Newton protegido por un
+intervalo de biyección. Dado que $g'=-\kappa$, la iteración es
+\begin{equation}
+  \tau_{n+1}=\tau_n+\frac{g(\tau_n)}{\kappa(\tau_n)} .
+\end{equation}
+Se mantiene un intervalo $[\tau_{lo},\tau_{hi}]$ que contiene a la raíz (porque $g$ es
+decreciente, $g>0$ implica que la raíz está a la derecha). Si un paso de Newton cae fuera del
+intervalo, se sustituye por su punto medio. Se inicia con $\tau_{hi}=t$ y una cota inferior segura
+deducida de $|\vv{\beta}|<1$. Se itera hasta $|\tau_{n+1}-\tau_n|<10^{-12}$ (máximo 80
+iteraciones). En la práctica converge en pocas iteraciones, incluso cerca de la frontera de la
+cascara de luz de un cambio de movimiento, donde $\kappa$ es pequeño.
+
+\subsection{Evaluación de los campos}
+Con $\tau=t_r$ se evalúa el estado $(\vv{x},\vv{\beta},\bdot)$ con las fórmulas
+cerradas de la sección anterior y se aplican \eqref{eq:E}--\eqref{eq:B}. El tiempo retardado se
+comparte entre $\vv{E}$ y $\vv{B}$. Como el cálculo es independiente para cada punto y cada
+instante, es embarazosamente paralelo, y cualquier instante se calcula sin simular los anteriores:
+un fotograma suelto (opción \texttt{--still}) cuesta lo mismo que cada fotograma de un vídeo.
+
+\subsection{Dos implementaciones}
+\begin{description}
+  \item[Backend NumPy (\texttt{lw/fields.py}).] Vectorizado. Itera todos los puntos hasta que
+        el último converge, y crea arreglos temporales en cada paso.
+  \item[Backend Numba (\texttt{lw/fast.py}).] Núcleo compilado \cite{numba}. Cada punto resuelve su
+        propio tiempo retardado y termina al converger; no hay arreglos temporales. Las tablas de
+        segmentos de todas las cargas se concatenan en arreglos planos. El núcleo es secuencial
+        a propósito: el paralelismo se logra por procesos sobre fotogramas.
+\end{description}
+Ambos dan los mismos campos (sección~\ref{sec:verif}).
+
+\subsection{Líneas de campo}
+Las líneas de campo de $\vv{E}$ en el plano se trazan con Runge--Kutta de cuarto orden a partir de
+28 semillas equiespaciadas en ángulo sobre una circunferencia de radio $r_0=0.45$ alrededor de la
+carga, y se siguen en el sentido que se aleja de ella hasta salir de la ventana o acercarse a otra
+carga. Para una carga que se mueve en el plano, la componente $E_z$ en $z=0$ es nula por simetría,
+de modo que son líneas del campo completo.
+
+Hay dos métodos. En el modo NumPy se interpola bilinealmente $E_x$ y $E_y$ sobre la malla ya
+calculada, con paso $h=0.06$. Cerca de la carga el campo varía como $R^{-2}$ y la malla ($\approx0.07$
+unidades) es del orden de $r_0$, de modo que el error de interpolación depende de la posición de
+la carga dentro de la celda y cambia de fotograma a fotograma; ese error angular pequeño se amplifica a lo
+largo de las líneas largas y se ve como vibración. En el modo Numba el campo exacto se evalúa
+en cada etapa de RK4 (sin interpolación), con $h=0.04$; esto reduce la vibración en un orden de
+magnitud (sección~\ref{sec:rend}). Las líneas son opcionales (\texttt{--no-lines}).
+
+\subsection{Visualización}
+Sobre una malla regular en el plano $z=0$ ($n_x\times n_y$, con $n_y$ determinado por la relación
+de aspecto de la ventana) se calculan en cada fotograma $\vv{E}$ y $B_z$. La escala espacial es la
+misma en ambos ejes ($1{:}1$); la opción \texttt{--square} hace la ventana cuadrada.
+\begin{itemize}
+  \item \textbf{Panel E, modo módulo.} Color: $\log_{10}|\vv{E}|$, limitado a $[-2.2,\,0.8]$, en una
+        escala secuencial de blanco a azul marino. Como es un módulo, es siempre positivo: una onda
+        $\cos\omega t$ se ve como $|\cos\omega t|$, con el doble de frecuencia espacial.
+  \item \textbf{Panel E, modo con signo} (\texttt{--e-mode signed}). Color: la componente
+        azimutal $E_\psi=\vv{E}\cdot(\hat{\vv{z}}\times\hat{\vv{r}})$ alrededor de la posición
+        actual de la carga. Es la parte transversal de la onda de radiación; el campo radial
+        de Coulomb no contribuye.
+  \item \textbf{Panel B.} $B_z$ con signo, con escala logarítmica simétrica (umbral lineal
+        $2\times10^{-3}$, límites $\pm1$) y un mapa divergente azul--blanco--rojo centrado en cero.
+        El mismo mapa se usa para $E_\psi$.
+  \item \textbf{Panel de información.} Trayectoria a la misma escala, flechas de velocidad y
+        aceleración, y las curvas $|\vv{\beta}|(t)$ y $|\vv{A}|(t)$ con una banda por cada tramo del
+        programa de movimiento.
+\end{itemize}
+Una escala logarítmica comprime los contrastes: dos amplitudes en relación 2:1 ocupan alrededor del 11~\%
+del rango de color, frente al 50~\% de una escala lineal, y por eso los patrones angulares se aprecian
+menos que en una representación lineal.
+
+\subsection{Flujo de trabajo y paralelismo}
+\texttt{render.py} calcula y dibuja cada fotograma en procesos trabajadores (\texttt{multiprocessing}),
+escribe los vídeos de $\vv{E}$ y $\vv{B}$ mediante \texttt{ffmpeg} (H.264, \texttt{yuv420p},
+CRF 18, 30 fps) y guarda un archivo \texttt{meta.json} con el muestreo temporal y la ventana.
+\texttt{compose.py} dibuja solo el panel de información y apila con \texttt{ffmpeg} los tres vídeos
+($[\vv{E}\,|\,\vv{B}]$ sobre la franja de información) sin recalcular ningún campo.
+
+%% =========================================================================
+\section{Verificación}
+\label{sec:verif}
+%% =========================================================================
+La suite de pruebas (\texttt{pytest}, 10 pruebas) comprueba el motor de campos contra resultados
+analíticos y los dos backends entre sí. La tabla~\ref{tab:verif} resume los errores medidos.
+
+\begin{table}[ht]
+\centering
+\caption{Verificación del motor. Los errores son los máximos observados en cada prueba.}
+\label{tab:verif}
+\begin{tabular}{@{}p{8.3cm}r@{}}
+\toprule
+Prueba & Error \\
+\midrule
+Trayectoria cerrada frente a integración numérica de $\vv{\beta}$ & $3.6\times10^{-9}$ \\
+Continuidad de posición y velocidad entre segmentos & $1.4\times10^{-9}$ \\
+Carga en reposo frente a Coulomb (relativo) & $1.1\times10^{-16}$ \\
+Velocidad constante frente a Heaviside--Feynman \eqref{eq:heaviside} & $5.8\times10^{-15}$ \\
+Residuo de la ecuación del tiempo retardado \eqref{eq:retardado} & $1.3\times10^{-12}$ \\
+Ley de Gauss con carga acelerada (flujo relativo) & $3.2\times10^{-4}$ \\
+Potencia radiada frente a Larmor (relativo, $\beta\ll1$) & $4\times10^{-3}$ \\
+Numba frente a NumPy (campos, relativo, dos cargas) & $2.9\times10^{-11}$ \\
+Oscilador: deriva de $\gamma+\tfrac12kx^{2}$ en $\approx10$ periodos & $6.8\times10^{-6}$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+El último valor de la tabla corresponde a una oscilación con $\omega=\pi/2$, $a=0.30$ y
+$t\in[0,40]$; la amplitud medida se mantiene en $0.30$ con error menor que $10^{-4}$ y
+$|\beta|_{\max}=0.436<1$. Las líneas de campo del backend Numba son tangentes a $\vv{E}$: la
+mediana de $|\sin\alpha|$ entre su tangente y el campo es menor que $7\times10^{-5}$.
+
+%% =========================================================================
+\section{Escenarios simulados}
+%% =========================================================================
+\subsection{Movimiento uniforme}
+Una carga con $\vv{\beta}=0.8\,\hat{\vv{x}}$ desde $x_0=-6$. El campo es el de
+Heaviside--Feynman~\eqref{eq:heaviside}: comprimido en la dirección perpendicular al movimiento y
+con las líneas centradas en la posición presente de la carga, no en la retardada. Es la
+verificación más directa de la implementación (error $5.8\times10^{-15}$, tabla~\ref{tab:verif}).
+
+\subsection{Aceleración y frenado relativistas}
+\label{sec:moving}
+El escenario \texttt{electron\_moving} usa un electrón, inicialmente en reposo en $x_0=-8$, con
+el programa: reposo (0--0.5), fuerza $\vv{A}=+0.35\,\hat{\vv{x}}$ durante 9 unidades (0.5--9.5),
+frenado con \texttt{brake} durante 9 unidades (9.5--18.5, con $\vv{A}=-0.35\,\hat{\vv{x}}$) y reposo
+(18.5--24.5). La velocidad máxima es $\beta=0.953$ ($\gamma=3.305$) en $t=9.5$, en $x=-1.415$, y
+la carga queda en reposo en $x=5.171$ en $t=18.5$.
+
+\paragraph{Salto del campo eléctrico a través del frente de luz.}
+La velocidad es continua hasta $\beta=0$ en $t=18.5$, pero la aceleración no: con $\gamma\to1$,
+$\dot{\beta}=A/\gamma^{3}\to-0.35$ y luego salta a cero al empezar el reposo. Como el término de
+radiación de~\eqref{eq:E} es proporcional a $\bdot$, el campo es discontinuo a través de la
+cascara de luz de radio $t-18.5$ centrada en la posición de parada. Evaluando~\eqref{eq:E} a
+ambos lados (desplazamiento relativo $10^{-4}$), el salto debe ser
+\begin{equation}
+  \Delta\vv{E}=q\,\frac{(\vv{n}\cdot\bdot)\,\vv{n}-\bdot}{R},
+  \qquad |\Delta\vv{E}|=\frac{|q|\,|\dot{\beta}|\sin\theta}{R}.
+  \label{eq:salto}
+\end{equation}
+La tabla~\ref{tab:salto} compara el valor medido con~\eqref{eq:salto} para $t=21.5$ ($R=3$).
+
+\begin{table}[ht]
+\centering
+\caption{Salto de $|\vv{E}|$ a través del frente emitido al detenerse la carga ($t=21.5$, $R=3$,
+$|\dot\beta|=0.35$).}
+\label{tab:salto}
+\begin{tabular}{@{}rcc@{}}
+\toprule
+$\theta$ (grados) & Salto medido & Predicción \eqref{eq:salto} \\
+\midrule
+30  & 0.0583 & 0.0583 \\
+60  & 0.1010 & 0.1010 \\
+90  & 0.1166 & 0.1167 \\
+120 & 0.1010 & 0.1010 \\
+150 & 0.0583 & 0.0583 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Por tanto, el codo de las líneas de campo en el frente es físico y no un artefacto de la malla ni
+del integrador. Es la imagen especular en el tiempo del arranque brusco en $t=0.5$. Si la fuerza se
+atenua suavemente hasta cero (aquí con una ley coseno), el salto a través del último frente baja
+de $0.117$ a $4.5\times10^{-5}$ (unas 2600 veces menos) y las líneas quedan lisas
+(figura~\ref{fig:kink}).
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=\textwidth]{figures/kink_sharp_vs_smooth.png}
+\caption{Campo eléctrico tres unidades de tiempo después de que el electrón queda en reposo.
+Izquierda: frenado con fuerza constante hasta el final (aceleración discontinua); las líneas
+muestran un codo en el frente de luz. Derecha: frenado que termina suavemente.}
+\label{fig:kink}
+\end{figure}
+
+\paragraph{Inversión del campo magnético de radiación.}
+Para $\beta\ll1$ y aceleración a lo largo de $\hat{\vv{x}}$, el campo magnético de radiación es
+$B_z=q\,n_y\,a_x/R$; cambia de signo con $a_x$. Durante la aceleración ($a_x>0$) y el frenado
+($a_x<0$) los pulsos tienen signos opuestos (figura~\ref{fig:moving}). La inversión no es
+instantánea: viaja con el frente de radio $t-9.5$ emitido al comenzar el frenado.
+
+\paragraph{Anulación simultánea de $B$ en el punto de retorno.}
+En $t=18.5$ el campo magnético se anula, y cambia de signo, en todos los puntos que ya reciben
+información del frenado uniforme. La figura~\ref{fig:valid}a lo muestra en puntos fijos a
+distancias $R=1$, 3 y 5 de la posición final. En esos puntos, antes de la llegada del frente,
+$B_z\simeq a\,\tau/R^{2}$ con $a=|A|=0.35$ y $\tau=t-18.5$: lineal en el tiempo, nulo en
+$\tau=0$ y de valor $a/R$ en el frente ($0.350$, $0.117$ y $0.070$ para $R=1,3,5$, medidos). No
+hay propagación instantánea: el campo de cada punto está determinado por el estado retardado
+de la carga. Los dos términos de~\eqref{eq:B}, el de velocidad ($\propto\beta/R^{2}$) y el de
+radiación ($\propto a/R$), tienen signos opuestos y se compensan cuando $t_r=18.5-R$, es
+decir en $t=18.5$ para cualquier $R$. Se trata de una consecuencia de la simetría temporal de la
+trayectoria hiperbólica respecto a su punto de retorno, bajo la cual $\vv{E}$ es par y $\vv{B}$ es
+impar. La anulación no ocurre en puntos fuera de la región informada por el frenado, cuyo borde
+es el frente de luz de radio $t-9.5$ (para $R>9$ en $t=18.5$): ahí $B_z$ permanece negativo y crece
+hacia el frente de la fase de aceleración.
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=0.95\textwidth]{figures/moving_B_frames.png}
+\caption{Campo magnético $B_z$ del escenario de aceleración y frenado en $t=6,12,18$ y $22$.
+Azul y rojo indican signos opuestos. En $t=22$, el disco blanco de radio $t-18.5=3.5$ es la
+región donde ya llega la información de que la carga está en reposo, y el anillo
+rojo-arriba es el pulso del frenado, de signo contrario al de la aceleración (azul-arriba).}
+\label{fig:moving}
+\end{figure}
+
+\subsection{Oscilador relativista bajo fuerza restauradora}
+El escenario \texttt{electron\_oscillating} parte del reposo en $x=a=0.30$ con
+$\vv{A}=-k\,\vv{x}$, $k=\omega^{2}$, $\omega=\pi/2$ y 6.4 periodos. La velocidad máxima es
+$\beta=0.436$ y el periodo medido, $4.16$, es un 4~\% mayor que el de pequeña amplitud (4.00).
+El campo radiado forma un tren de ondas con el patrón de dipolo: en el panel con signo, $E_\psi$
+y $B_z$ coinciden lejos de la carga, lo que es la relación de fase de~\eqref{eq:BzEpsi}
+(figura~\ref{fig:osc}). El pulso inicial se debe al arranque abrupto de la fuerza.
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=\textwidth]{figures/oscillator_E_B.png}
+\caption{Oscilador relativista en $t=20$. Izquierda: $E_\psi$ con signo (componente azimutal).
+Derecha: $B_z$. La amplitud decae como $1/R$ y se anula sobre el eje de oscilación ($x$).}
+\label{fig:osc}
+\end{figure}
+
+\subsection{Antena de dipolo corto}
+El escenario \texttt{electron\_antenna} cambia solo los parámetros: $\lambda=3$ ($\omega=2\pi/3$),
+amplitud $a=0.05$ ($a/\lambda=0.017$) y $\beta_{\max}=a\omega=0.10$, 8 periodos. Es el régimen de
+un dipolo corto, en el que valen las fórmulas~\eqref{eq:dipolo}--\eqref{eq:BzEpsi}. Los valores
+pico de $|B_z|$ sobre el eje $y$ ($\psi=90^\circ$) divididos por $a\omega^{2}/R$ son $1.008$, $1.002$ y
+$1.001$ en $R=4,8,12$. A $R=8$, los picos medidos a $\psi=90^\circ$, $60^\circ$, $30^\circ$ y
+$10^\circ$ son $0.0275$, $0.0241$, $0.0143$ y $0.0050$, frente a $0.0274$, $0.0237$, $0.0137$ y
+$0.0048$ de $\sin\psi\,a\omega^{2}/R$ (figura~\ref{fig:valid}b,c). En $R=8$ ($R\approx2.7\lambda$)
+la serie temporal difiere de la fórmula de campo lejano hasta en un 12~\% de la amplitud; son
+términos de campo cercano, en cuadratura con el de radiación, de orden $1/(kR)$, que no afectan
+los picos.
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=\textwidth]{figures/antenna_E_B.png}
+\caption{Antena de dipolo corto en $t=20$ ($E_\psi$ a la izquierda, $B_z$ a la derecha). El patrón
+es el de un dipolo: nulo sobre el eje de oscilación y máximo en la dirección perpendicular.}
+\label{fig:ant}
+\end{figure}
+
+\begin{figure}[ht]
+\centering
+\includegraphics[width=\textwidth]{figures/validation.png}
+\caption{Validación con los campos exactos. (a) $B_z$ en puntos fijos a distancia $R$ de la
+posición final del electrón, escenario de aceleración y frenado: se anula y cambia de signo
+en $t=18.5$ y cae a cero cuando llega el frente de luz de la parada (línea punteada). El salto
+cercano a $t\approx17.8$ en $R=5$ es la llegada del frente emitido al comenzar el frenado. (b) $B_z$ en
+$R=8$, $\psi=90^\circ$ en la antena, frente a la fórmula de campo lejano~\eqref{eq:BzEpsi}.
+(c) Valor pico de $|B_z|$ en $R=8$ en función del ángulo $\psi$ respecto al eje del dipolo, frente
+a $a\omega^{2}\sin\psi/R$.}
+\label{fig:valid}
+\end{figure}
+
+%% =========================================================================
+\section{Rendimiento}
+\label{sec:rend}
+%% =========================================================================
+Las mediciones se hicieron en un entorno de dos núcleos, con el escenario de la
+sección~\ref{sec:moving}, malla de $400$ puntos en $x$ y paneles de $720$ píxeles de alto.
+\begin{itemize}
+  \item \textbf{Campos en la malla} ($\approx90\,000$ puntos): de $0.8$~s (NumPy) a entre $0.05$ y
+        $0.13$~s (Numba), es decir, de 7 a 16 veces más rápido según el instante; los puntos en
+        regiones estáticas convergen con una o dos iteraciones.
+  \item \textbf{Fotograma completo} (campos, líneas, dibujo de E y B): de $0.56$ a $0.16$~s, unas
+        $3.5$ veces más rápido. Esto incluye el dibujo en paralelo, que también acelera
+        el backend NumPy frente a la versión anterior con dibujo secuencial.
+  \item \textbf{Líneas de campo con campo exacto}: unos $0.05$~s por fotograma.
+\end{itemize}
+Con las líneas exactas, la vibración entre fotogramas (segunda diferencia de la posición de un punto a
+una longitud de arco dada, en $t=12$) baja de $0.023$ a $0.0012$ unidades a 8 unidades de la carga y
+de $0.035$ a $0.0047$ a 15 unidades. El residuo se debe a que un paso de RK4 puede caer a un lado o
+a otro de un frente de luz, donde el campo realmente salta. Ahora los cuellos de botella son el
+dibujo con matplotlib y la codificación, de modo que el beneficio de Numba se satura al aumentar
+el número de núcleos.
+
+%% =========================================================================
+\section{Limitaciones y trabajo futuro}
+\label{sec:limites}
+%% =========================================================================
+\begin{itemize}
+  \item \textbf{Trayectoria impuesta.} No hay reacción de radiación ni interacción dinámica
+        entre cargas. El soporte de varias cargas existe en el motor de campos (superposición) pero
+        las trayectorias son independientes.
+  \item \textbf{Divergencia en la carga.} El campo diverge como $R^{-2}$ en la propia carga; por eso las
+        líneas parten de una circunferencia de radio $r_0$ y no del punto.
+  \item \textbf{Escalas de color.} Las escalas logarítmicas facilitan ver el campo lejano, pero
+        comprimen los contrastes; una escala lineal normalizada por $R$ mostraría mejor el patrón
+        angular.
+  \item \textbf{Fuerza restauradora discretizada.} Es de segundo orden en el paso $h$; con
+        $h=0.01$ la conservación de la energía es de $7\times10^{-6}$ en 10 periodos.
+  \item \textbf{Tres dimensiones.} La física y el núcleo de cálculo ya son tridimensionales
+        (vectores de tres componentes). Falta: muestreo (una malla $N^{3}$ cuesta $N$ veces más por
+        fotograma, por lo que conviene muestrear planos o superficies, como una esfera para el
+        patrón de radiación), líneas de campo 3D, un visualizador 3D (isosuperficies,
+        cámara) y, para volúmenes, aceleración por GPU.
+\end{itemize}
+
+%% =========================================================================
+\appendix
+\section{Reproducibilidad}
+%% =========================================================================
+\subsection{Estructura del código}
+\begin{description}
+  \item[\texttt{lw/trajectory.py}] Trayectorias a tramos: \texttt{force}, \texttt{coast},
+        \texttt{rest}, \texttt{brake}, \texttt{change\_velocity}, \texttt{restoring}.
+  \item[\texttt{lw/fields.py}] Campos de Liénard--Wiechert y tiempo retardado (NumPy).
+  \item[\texttt{lw/fast.py}] Núcleo Numba y trazador de líneas con el campo exacto.
+  \item[\texttt{viz.py}] Paneles de campo e información, mapas de color, integrador de líneas
+        sobre malla, escritura de vídeo.
+  \item[\texttt{render.py}, \texttt{compose.py}] Generación de los vídeos de $\vv{E}$ y $\vv{B}$
+        y del vídeo de resumen.
+  \item[\texttt{scenarios/}] Escenarios de ejemplo: \texttt{uniform\_motion},\\
+        \texttt{electron\_moving}, \texttt{electron\_oscillating},\\
+        \texttt{electron\_antenna}.
+  \item[\texttt{tests/}] Verificación (10 pruebas).
+\end{description}
+
+\subsection{Ejemplo de uso}
+\begin{lstlisting}
+# un fotograma en un instante concreto (no simula los anteriores)
+python render.py scenarios/electron_antenna.py --still 20 \
+       --square --no-lines --e-mode signed
+
+# video completo de E y B, y luego el resumen
+python render.py scenarios/electron_antenna.py --height 720 --grid 400 --fps 30 \
+       --no-lines --square --e-mode signed
+python compose.py output/electron_antenna/electron_antenna_meta.json
+
+# pruebas
+python -m pytest -q tests
+\end{lstlisting}
+
+\subsection{Definición de un escenario}
+\begin{lstlisting}
+import numpy as np
+from lw import Charge, Scenario, Trajectory
+
+traj = Trajectory(x0=(-8, 0, 0))
+traj.rest(0.5)                                  # reposo
+traj.force((0.35, 0, 0), 9.0, "fuerza +x")      # A = d(gamma*beta)/dt
+traj.brake(9.0)                                 # reposo exacto al final
+traj.rest(6.0)
+scenario = Scenario(charges=[Charge(-1.0, traj)], xlim=(-14, 14),
+                    ylim=(-7.875, 7.875), duration=traj.t_end)
+\end{lstlisting}
+
+\subsection{Entorno}
+Python 3 con NumPy \cite{numpy}, Matplotlib \cite{matplotlib} y, opcionalmente, Numba \cite{numba};
+\texttt{ffmpeg} para la codificación de vídeo.
+
+%% =========================================================================
+\begin{thebibliography}{9}
+\bibitem{jackson} J.~D. Jackson, \emph{Classical Electrodynamics}, 3.\textsuperscript{a} ed.,
+  Wiley, 1999 (cap.~14, campos de una carga en movimiento arbitrario).
+\bibitem{landau} L.~D. Landau y E.~M. Lifshitz, \emph{The Classical Theory of Fields},
+  4.\textsuperscript{a} ed., Butterworth--Heinemann, 1975.
+\bibitem{rohrlich} F. Rohrlich, \emph{Classical Charged Particles},
+  3.\textsuperscript{a} ed., World Scientific, 2007.
+\bibitem{numba} S.~K. Lam, A. Pitrou y S. Seibert, ``Numba: a LLVM-based Python JIT compiler'',
+  en \emph{Proc. Second Workshop on the LLVM Compiler Infrastructure in HPC}, 2015.
+\bibitem{numpy} C.~R. Harris \emph{et al.}, ``Array programming with NumPy'', \emph{Nature}
+  \textbf{585}, 357--362 (2020).
+\bibitem{matplotlib} J.~D. Hunter, ``Matplotlib: A 2D graphics environment'',
+  \emph{Computing in Science \& Engineering} \textbf{9}, 90--95 (2007).
+\end{thebibliography}
+
+\end{document}

@@ -157,8 +157,11 @@ def close_writer(proc):
 # Field panel (E or B)
 # ----------------------------------------------------------------------
 class FieldPanel:
-    def __init__(self, scenario, xs, ys, kind, height, n_lines=28, line_fn=None):
-        assert kind in ("E", "B")
+    def __init__(self, scenario, xs, ys, kind, height, n_lines=28, line_fn=None, show_lines=True,
+                 e_mode="magnitude"):
+        assert kind in ("E", "B") and e_mode in ("magnitude", "signed")
+        self.signed_E = (kind == "E" and e_mode == "signed")   # show E_psi with sign
+        self.show_lines = show_lines            # draw E field lines (E panel only)
         self.scenario, self.xs, self.ys, self.kind, self.n_lines = scenario, xs, ys, kind, n_lines
         self.line_fn = line_fn      # optional: line_fn(t, center) -> list of (n,2) arrays (exact lines)
         W, H, m = panel_geometry(scenario, height)
@@ -171,10 +174,20 @@ class FieldPanel:
                                      (H - m["bottom"] - m["top"]) / H])
         ext = (*scenario.xlim, *scenario.ylim)
         empty = np.zeros((len(ys), len(xs)))
-        if kind == "E":
+        if self.signed_E:
+            self.im = self.ax.imshow(empty, origin="lower", extent=ext, cmap=CMAP_B,
+                                     norm=SymLogNorm(B_LINTHRESH, vmin=-B_LIM, vmax=B_LIM,
+                                                     linscale=0.35, base=10),
+                                     interpolation="bilinear")
+            title = "Electric field  E (signed)"
+            sub = "color: E_ψ, azimuthal component around the charge" + (
+                "   ·   lines: field lines" if show_lines else "")
+            ticks, label = [-1, -0.1, 0, 0.1, 1], "E_ψ"
+        elif kind == "E":
             self.im = self.ax.imshow(empty, origin="lower", extent=ext, cmap=CMAP_E,
                                      vmin=LOGE_MIN, vmax=LOGE_MAX, interpolation="bilinear")
-            title, sub = "Electric field  E", "color: log₁₀|E|   ·   lines: field lines"
+            title, sub = "Electric field  E", ("color: log₁₀|E|   ·   lines: field lines" if show_lines
+                                              else "color: log₁₀|E|")
             ticks, label = [-2, -1, 0], "log₁₀|E|"
         else:
             self.im = self.ax.imshow(empty, origin="lower", extent=ext, cmap=CMAP_B,
@@ -207,11 +220,11 @@ class FieldPanel:
         self.dot, = self.ax.plot([], [], "o", ms=7.5 * s, color="#111111", mec="#ffffff",
                                  mew=1.4 * s, zorder=6)
         self.lines = LineCollection([], colors=FG, linewidths=0.8 * s, alpha=0.6, zorder=3)
-        if kind == "E":
+        if kind == "E" and show_lines:
             self.ax.add_collection(self.lines)
 
     def draw(self, t, data):
-        Ex, Ey, logE, Bz = data
+        Ex, Ey, logE, Bz, Epsi = data
         traj = self.scenario.charges[0].traj
         xc, _, _ = traj.state(np.array(t))
         self.glow.set_data([xc[0]], [xc[1]])
@@ -220,7 +233,9 @@ class FieldPanel:
         if self.kind == "B":
             self.im.set_data(Bz)
             return
-        self.im.set_data(logE)
+        self.im.set_data(Epsi if self.signed_E else logE)
+        if not self.show_lines:
+            return
         if self.line_fn is not None:
             self.lines.set_segments(self.line_fn(t, xc[:2]))
         else:
@@ -295,7 +310,13 @@ class InfoPanel:
         for ax in (self.axV, self.axF):
             _style_axes(ax, s)
         self.axV.tick_params(labelbottom=False)
+        merged = []                           # consecutive segments with the same label -> one band
         for seg in traj.segments:
+            if merged and merged[-1]["label"] == seg["label"] and abs(merged[-1]["t1"] - seg["t0"]) < 1e-9:
+                merged[-1]["t1"] = seg["t1"]
+            else:
+                merged.append(dict(t0=seg["t0"], t1=seg["t1"], label=seg["label"]))
+        for seg in merged:
             for ax in (self.axV, self.axF):
                 ax.axvspan(seg["t0"], seg["t1"], color="#000000", alpha=0.045, lw=0)
             self.axV.text((seg["t0"] + seg["t1"]) / 2, 1.02, seg["label"], color=MUTED,

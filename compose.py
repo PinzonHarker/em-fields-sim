@@ -42,6 +42,8 @@ def main():
 
     # 1) info strip (cheap: no field computation)
     scenario = load_scenario(meta["scenario"])
+    if "xlim" in meta:                       # window used by render.py (e.g. with --square)
+        scenario.xlim, scenario.ylim = tuple(meta["xlim"]), tuple(meta["ylim"])
     info = InfoPanel(scenario, meta["height"])
     w = open_writer(info_path, info.size, meta["fps"])
     times = meta["start"] + meta["step"] * np.arange(meta["n_frames"])

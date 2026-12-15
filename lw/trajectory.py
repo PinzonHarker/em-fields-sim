@@ -79,10 +79,35 @@ class Trajectory:
             raise ValueError("A must have 3 components (use z=0 in 2D)")
         if duration <= 0:
             raise ValueError("duration must be positive")
+        self._push(A, duration, label)
+        self._rebuild()
+        return self
+
+    def _push(self, A, duration, label):
+        """Append a segment without rebuilding the lookup tables."""
         x1, u1 = _advance(self._x, self._u, A, duration)
         self.segments.append(dict(t0=self._t, t1=self._t + duration,
-                                  A=A.copy(), label=label))
+                                  A=np.array(A, float), label=label))
         self._x, self._u, self._t = x1, u1, self._t + duration
+
+    def restoring(self, k, center, duration, dt=0.01, label="restoring force"):
+        """Restoring force  A = d(γβ)/dt = -k (x - center),  integrated for `duration`.
+
+        This is the relativistic oscillator: the force is -k·(x - center) and the
+        momentum is γβ, so |β| < 1 always. For small amplitudes the angular
+        frequency is ω = √k (with c = 1; k has units 1/time²); at large amplitude
+        the period gets slightly longer.
+
+        The force is approximated by many short constant-force segments (each exact),
+        with the force evaluated at the midpoint of the segment (second order), so the
+        error is ~ (ω·dt)²; with the default dt = 0.01 it is far below visual level.
+        """
+        center = np.asarray(center, float)
+        n = int(round(duration / dt))
+        h = duration / n
+        for _ in range(n):
+            xm, _ = _advance(self._x, self._u, -k * (self._x - center), h / 2)   # predictor
+            self._push(-k * (xm - center), h, label)
         self._rebuild()
         return self
 

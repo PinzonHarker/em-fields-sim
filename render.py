@@ -17,6 +17,12 @@ The retarded-time solve is shared by E and B, so both videos cost one pass.
 Each worker process computes AND draws its frames; the main process only feeds ffmpeg,
 so everything is spread across all processor cores.
 
+Useful options:
+    --no-lines   omit the electric field lines (also ~30 % faster)
+    --e-mode signed   E panel shows the signed component E_psi (red/blue) instead of |E|
+    --square     square window (y range = x range); the 1:1 scale of the axes is always kept
+    --still t..  PNG images at those times only (no video, no other frame is computed)
+
 Backends (--backend):
     numba  (default if numba is installed) compiled field solver + field lines traced
            with the exact field at every RK4 stage (no grid interpolation, less jitter)
@@ -41,6 +47,8 @@ _POINTS = None
 _ENGINE = None          # FastEngine when the numba backend is used
 _PANELS = None          # per-process matplotlib panels
 _XS = _YS = None
+_LINES = True         # draw E field lines
+_EMODE = "magnitude"   # E panel: "magnitude" (log10|E|) or "signed" (E_psi)
 
 
 def compute(t):
@@ -50,22 +58,29 @@ def compute(t):
     else:
         E, B = total_field(_SCENARIO.charges, _POINTS, t)
     Emag = np.linalg.norm(E, axis=-1)
+    # signed azimuthal component of E around the charge: E_psi = E . (z_hat x r_hat)
+    # (for a radiating charge this is the transverse part of the wave; Coulomb's radial
+    # part does not contribute)
+    xc = _SCENARIO.charges[0].traj.state(np.array(t))[0]
+    dx, dy = _POINTS[..., 0] - xc[0], _POINTS[..., 1] - xc[1]
+    Epsi = (-dy * E[..., 0] + dx * E[..., 1]) / np.maximum(np.hypot(dx, dy), 1e-9)
     return (E[..., 0].astype(np.float32), E[..., 1].astype(np.float32),
             np.log10(np.maximum(Emag, 1e-9)).astype(np.float32),
-            B[..., 2].astype(np.float32))
+            B[..., 2].astype(np.float32), Epsi.astype(np.float32))
 
 
 def _make_panels(kinds, height):
     line_fn = None
-    if _ENGINE is not None:
+    if _ENGINE is not None and _LINES:
         sc = _SCENARIO
         line_fn = lambda t, c: _ENGINE.field_lines(t, c, sc.xlim, sc.ylim)  # noqa: E731
-    return {k: FieldPanel(_SCENARIO, _XS, _YS, k, height, line_fn=line_fn) for k in kinds}
+    return {k: FieldPanel(_SCENARIO, _XS, _YS, k, height, line_fn=line_fn, show_lines=_LINES,
+                           e_mode=_EMODE) for k in kinds}
 
 
-def _init(scenario, pts, xs, ys, backend, kinds, height):
-    global _SCENARIO, _POINTS, _ENGINE, _PANELS, _XS, _YS
-    _SCENARIO, _POINTS, _XS, _YS = scenario, pts, xs, ys
+def _init(scenario, pts, xs, ys, backend, kinds, height, lines=True, e_mode="magnitude"):
+    global _SCENARIO, _POINTS, _ENGINE, _PANELS, _XS, _YS, _LINES, _EMODE
+    _SCENARIO, _POINTS, _XS, _YS, _LINES, _EMODE = scenario, pts, xs, ys, lines, e_mode
     if backend == "numba":
         from lw.fast import FastEngine
         _ENGINE = FastEngine(scenario.charges)
@@ -100,11 +115,22 @@ def main():
     ap.add_argument("--processes", type=int, default=os.cpu_count())
     ap.add_argument("--backend", choices=["numba", "numpy"], default=None,
                     help="field solver (default: numba if installed, else numpy)")
+    ap.add_argument("--lines", action=argparse.BooleanOptionalAction, default=True,
+                    help="draw the electric field lines (--no-lines to omit them; also faster)")
+    ap.add_argument("--e-mode", choices=["magnitude", "signed"], default="magnitude",
+                    help="E panel: magnitude = log10|E| (always positive); "
+                         "signed = azimuthal component E_psi, red/blue like B (shows the wave oscillating)")
+    ap.add_argument("--square", action="store_true",
+                    help="make the window square: y range = x range (same centre in y)")
     ap.add_argument("--still", type=float, nargs="+",
                     help="only save PNG images at these simulation times")
     a = ap.parse_args()
 
     scenario = load_scenario(a.scenario)
+    if a.square:
+        yc = 0.5 * (scenario.ylim[0] + scenario.ylim[1])
+        half = 0.5 * (scenario.xlim[1] - scenario.xlim[0])
+        scenario.ylim = (yc - half, yc + half)
     name = a.name or os.path.splitext(os.path.basename(a.scenario))[0]
     out_dir = os.path.join(a.output_dir, name)           # one subfolder per scenario
     os.makedirs(out_dir, exist_ok=True)
@@ -119,7 +145,7 @@ def main():
             backend = "numpy"
             print("numba not found: using the (slower) numpy backend")
     print(f"backend: {backend}")
-    _init(scenario, pts, xs, ys, backend, kinds, a.height)
+    _init(scenario, pts, xs, ys, backend, kinds, a.height, a.lines, a.e_mode)
     panels = _PANELS
 
     if a.still:
@@ -140,7 +166,7 @@ def main():
                for k in kinds}
     t0 = time.time()
     with Pool(a.processes, initializer=_init,
-              initargs=(scenario, pts, xs, ys, backend, kinds, a.height)) as pool:
+              initargs=(scenario, pts, xs, ys, backend, kinds, a.height, a.lines, a.e_mode)) as pool:
         for i, frames in enumerate(pool.imap(render_frame, times, chunksize=1)):
             for k in kinds:
                 writers[k].stdin.write(frames[k])
@@ -152,6 +178,7 @@ def main():
         close_writer(w)
 
     meta = dict(name=name, scenario=os.path.abspath(a.scenario), height=a.height, fps=a.fps,
+                xlim=list(scenario.xlim), ylim=list(scenario.ylim), lines=a.lines, e_mode=a.e_mode,
                 start=a.start, step=step, n_frames=len(times), fields=kinds,
                 panel_size=list(size))
     meta_path = os.path.join(out_dir, f"{name}_meta.json")
