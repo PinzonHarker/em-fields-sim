@@ -26,7 +26,9 @@ The core works with 3D vectors; the current renderer shows the $z = 0$ plane.
 
 `render.py` computes the retarded-time solution once per frame and feeds both panels, so
 E and B cost a single pass. `compose.py` only draws the cheap info strip and stacks the
-videos with ffmpeg. The computation uses all CPU cores (`--processes N` to limit them).
+videos with ffmpeg. The computation uses all CPU cores (`--processes N` to limit them). With numba installed
+(`pip install numba`) the compiled backend is used by default (`--backend numpy` to force the
+pure NumPy one); it also traces the field lines with the exact field instead of the interpolated grid.
 
 ## Defining the motion
 

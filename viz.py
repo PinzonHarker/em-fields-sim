@@ -157,9 +157,10 @@ def close_writer(proc):
 # Field panel (E or B)
 # ----------------------------------------------------------------------
 class FieldPanel:
-    def __init__(self, scenario, xs, ys, kind, height, n_lines=28):
+    def __init__(self, scenario, xs, ys, kind, height, n_lines=28, line_fn=None):
         assert kind in ("E", "B")
         self.scenario, self.xs, self.ys, self.kind, self.n_lines = scenario, xs, ys, kind, n_lines
+        self.line_fn = line_fn      # optional: line_fn(t, center) -> list of (n,2) arrays (exact lines)
         W, H, m = panel_geometry(scenario, height)
         self.size = (W, H)
         s = H / 720.0
@@ -220,7 +221,10 @@ class FieldPanel:
             self.im.set_data(Bz)
             return
         self.im.set_data(logE)
-        self.lines.set_segments(field_lines(Ex, Ey, self.xs, self.ys, xc, self.n_lines))
+        if self.line_fn is not None:
+            self.lines.set_segments(self.line_fn(t, xc[:2]))
+        else:
+            self.lines.set_segments(field_lines(Ex, Ey, self.xs, self.ys, xc, self.n_lines))
 
     def frame_rgba(self):
         self.fig.canvas.draw()

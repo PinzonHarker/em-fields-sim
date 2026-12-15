@@ -14,7 +14,13 @@ Outputs go to its own subfolder, <output-dir>/<name>/ (default output/<name>/):
 Then:  python compose.py output/<name>/<name>_meta.json     (no field recomputation)
 
 The retarded-time solve is shared by E and B, so both videos cost one pass.
-The computation is spread across all processor cores.
+Each worker process computes AND draws its frames; the main process only feeds ffmpeg,
+so everything is spread across all processor cores.
+
+Backends (--backend):
+    numba  (default if numba is installed) compiled field solver + field lines traced
+           with the exact field at every RK4 stage (no grid interpolation, less jitter)
+    numpy  pure NumPy; lines are traced on the interpolated grid
 """
 import argparse
 import json
@@ -32,20 +38,48 @@ from viz import (BG, FieldPanel, close_writer, load_scenario, make_grid,  # noqa
 
 _SCENARIO = None
 _POINTS = None
+_ENGINE = None          # FastEngine when the numba backend is used
+_PANELS = None          # per-process matplotlib panels
+_XS = _YS = None
 
 
 def compute(t):
     """Fields on the plane at time t (runs in each worker process)."""
-    E, B = total_field(_SCENARIO.charges, _POINTS, t)
+    if _ENGINE is not None:
+        E, B = _ENGINE.fields(_POINTS, t)
+    else:
+        E, B = total_field(_SCENARIO.charges, _POINTS, t)
     Emag = np.linalg.norm(E, axis=-1)
     return (E[..., 0].astype(np.float32), E[..., 1].astype(np.float32),
             np.log10(np.maximum(Emag, 1e-9)).astype(np.float32),
             B[..., 2].astype(np.float32))
 
 
-def _init(scenario, pts):
-    global _SCENARIO, _POINTS
-    _SCENARIO, _POINTS = scenario, pts
+def _make_panels(kinds, height):
+    line_fn = None
+    if _ENGINE is not None:
+        sc = _SCENARIO
+        line_fn = lambda t, c: _ENGINE.field_lines(t, c, sc.xlim, sc.ylim)  # noqa: E731
+    return {k: FieldPanel(_SCENARIO, _XS, _YS, k, height, line_fn=line_fn) for k in kinds}
+
+
+def _init(scenario, pts, xs, ys, backend, kinds, height):
+    global _SCENARIO, _POINTS, _ENGINE, _PANELS, _XS, _YS
+    _SCENARIO, _POINTS, _XS, _YS = scenario, pts, xs, ys
+    if backend == "numba":
+        from lw.fast import FastEngine
+        _ENGINE = FastEngine(scenario.charges)
+    _PANELS = _make_panels(kinds, height)
+
+
+def render_frame(t):
+    """Compute and draw one frame; returns the RGBA bytes of each panel."""
+    data = compute(t)
+    out = {}
+    for k, p in _PANELS.items():
+        p.draw(t, data)
+        out[k] = bytes(p.frame_rgba())
+    return out
 
 
 def main():
@@ -64,6 +98,8 @@ def main():
     ap.add_argument("--start", type=float, default=0.0)
     ap.add_argument("--end", type=float, default=None)
     ap.add_argument("--processes", type=int, default=os.cpu_count())
+    ap.add_argument("--backend", choices=["numba", "numpy"], default=None,
+                    help="field solver (default: numba if installed, else numpy)")
     ap.add_argument("--still", type=float, nargs="+",
                     help="only save PNG images at these simulation times")
     a = ap.parse_args()
@@ -74,8 +110,17 @@ def main():
     os.makedirs(out_dir, exist_ok=True)
     kinds = ["E", "B"] if a.fields == "both" else [a.fields]
     xs, ys, pts = make_grid(scenario, a.grid)
-    panels = {k: FieldPanel(scenario, xs, ys, k, a.height) for k in kinds}
-    _init(scenario, pts)
+    backend = a.backend
+    if backend is None:
+        try:
+            import numba  # noqa: F401
+            backend = "numba"
+        except ImportError:
+            backend = "numpy"
+            print("numba not found: using the (slower) numpy backend")
+    print(f"backend: {backend}")
+    _init(scenario, pts, xs, ys, backend, kinds, a.height)
+    panels = _PANELS
 
     if a.still:
         for t in a.still:
@@ -94,11 +139,11 @@ def main():
     writers = {k: open_writer(os.path.join(out_dir, f"{name}_{k}.mp4"), size, a.fps)
                for k in kinds}
     t0 = time.time()
-    with Pool(a.processes, initializer=_init, initargs=(scenario, pts)) as pool:
-        for i, data in enumerate(pool.imap(compute, times, chunksize=1)):
-            for k, p in panels.items():
-                p.draw(times[i], data)
-                writers[k].stdin.write(p.frame_rgba())
+    with Pool(a.processes, initializer=_init,
+              initargs=(scenario, pts, xs, ys, backend, kinds, a.height)) as pool:
+        for i, frames in enumerate(pool.imap(render_frame, times, chunksize=1)):
+            for k in kinds:
+                writers[k].stdin.write(frames[k])
             if i % 10 == 0:
                 el = time.time() - t0
                 left = el / (i + 1) * (len(times) - i - 1)
