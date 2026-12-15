@@ -1,33 +1,36 @@
 # em-fields-sim
 
 Electric and magnetic fields of point charges on arbitrary trajectories, computed
-with the exact **Liénard–Wiechert** solution (retarded time), not a Maxwell grid
-solver. Units: c = 1 and q/(4πε₀) = 1 (an electron is q = −1).
-The core works with 3D vectors; the current renderer shows the z = 0 plane.
+with the exact **Liénard–Wiechert** solution (retarded time). Units: $c = 1$ and $q/(4πε₀) = 1$ (an electron is q = −1).
+The core works with 3D vectors; the current renderer shows the $z = 0$ plane.
 
 ## Install (once)
 
     conda install numpy matplotlib ffmpeg      # or: pip install -r requirements.txt
 
-## Usage
+## Workflow: fields once, summary for free
 
     # 1) Verify the physics (7 tests, ~1 s)
     python tests/test_physics.py               # or: pytest tests/
 
     # 2) Quick stills at specific times
-    python render.py scenarios/electron_example.py --still 4 9 14 --height 720 --grid 480
+    python render.py scenarios/uniform_motion.py --still 3 8 12 --height 540 --grid 300
 
-    # 3) Quick test video
-    python render.py scenarios/electron_example.py --height 540 --grid 260 --fps 20 --speed 2
+    # 3) Render the fields: ONE pass writes two videos (E and B)
+    python render.py scenarios/uniform_motion.py --height 720 --grid 400 --fps 30
+    #    -> output/uniform_motion/uniform_motion_E.mp4, ..._B.mp4, ..._meta.json  (one subfolder per scenario)
 
-    # 4) Final video
-    python render.py scenarios/electron_example.py --height 1080 --grid 720 --fps 30
+    # 4) Summary video from those two videos (no field is recomputed, takes seconds)
+    python compose.py output/uniform_motion/uniform_motion_meta.json
+    #    -> output/uniform_motion/uniform_motion_summary.mp4   [ E | B ] over [ trajectory, arrows, |β|(t), |A|(t) ]
 
-Videos go to `output/`. The computation uses all CPU cores (`--processes N` to limit them).
+`render.py` computes the retarded-time solution once per frame and feeds both panels, so
+E and B cost a single pass. `compose.py` only draws the cheap info strip and stacks the
+videos with ffmpeg. The computation uses all CPU cores (`--processes N` to limit them).
 
 ## Defining the motion
 
-Edit `scenarios/electron_example.py` (or copy it):
+Edit a file in `scenarios/` (or copy one):
 
     traj = Trajectory(x0=(-3, 0, 0))
     traj.rest(2.0)                          # stay still
@@ -38,20 +41,26 @@ Edit `scenarios/electron_example.py` (or copy it):
     traj.rest(4.0)
 
 `force(A, duration)` uses A = d(γβ)/dt; at low speeds A is the acceleration, and
-|β| never reaches 1. There is also `change_velocity(beta_final, duration)`.
+|β| never reaches 1. There is also `change_velocity(beta_final, duration)`, and
+`Trajectory(x0, beta0)` starts the charge already moving (uniform motion).
+
+Included scenarios: `uniform_motion.py` (β = 0.8 straight line) and
+`electron_example.py` (rest → accelerate → coast → turn → brake → rest).
 
 ## Layout
 
     lw/trajectory.py    piecewise trajectory, exact closed-form position
     lw/fields.py        retarded time + E and B fields (superposition of charges)
     lw/scenario.py      charges + visualization window
-    render.py           fields → frames → MP4 (ffmpeg)
+    viz.py              light theme, field panels, own RK4 field lines, info strip
+    render.py           fields → E.mp4 and B.mp4 (one pass)
+    compose.py          E.mp4 + B.mp4 + info strip → summary.mp4 (ffmpeg)
     tests/              checks against Coulomb, Heaviside, Gauss and Larmor
 
 ## Planned
 
 - Several charges in one scenario (the fields already superpose).
 - 3D grid and arbitrary slicing planes.
-- Own field-line integrator (RK4 on the exact field) instead of `streamplot`.
+- Faster kernel (Numba / GPU) once profiling says the field solve dominates.
 - Manim output.
 - Charge–charge interaction (Lorentz force from retarded fields).
